@@ -1,8 +1,8 @@
 use super::{remember, sparse_reads};
 use crate::program::recurse::WayVertices;
 use regol::{
-    Bounds, Feature, FeatureType, Library, Point, PreparedQuery, Query, Selector, Types,
-    source::Source,
+    Bounds, Feature, FeatureLinks, FeatureType, Library, Point, PreparedQuery, Query, Selector,
+    Types, source::Source,
 };
 use rstar::{AABB, RTree};
 use std::{
@@ -142,6 +142,7 @@ fn contains_input<S: Source>(
 
 pub(super) fn nodes<'a, 'q, S: Source>(
     input: &'q [Feature<'a, S>],
+    intersects_input: bool,
     mut remaining: u64,
     check: &'q impl Fn() -> Result<(), String>,
 ) -> impl Iterator<Item = regol::Result<Feature<'a, S>>> + 'q
@@ -150,6 +151,7 @@ where
 {
     let mut input = input.iter().copied();
     let mut vertices: Option<WayVertices<'a, S>> = None;
+    let mut records: Option<FeatureLinks<'a, S>> = None;
     let mut seen = HashSet::new();
     let mut done = false;
     std::iter::from_fn(move || {
@@ -159,20 +161,31 @@ where
         let result = sparse_reads(|| {
             loop {
                 spend(&mut remaining, "way node traversal steps", check)?;
-                if let Some(pending) = &mut vertices {
-                    if let Some(node) = pending.next()? {
-                        if remember(&mut seen, node.id()) {
-                            return Ok(Some(node));
-                        }
-                        continue;
+                let node = if let Some(pending) = &mut vertices {
+                    pending.next()?
+                } else if let Some(pending) = &mut records {
+                    pending.next().transpose()?
+                } else {
+                    None
+                };
+                if let Some(node) = node {
+                    if remember(&mut seen, node.id()) {
+                        return Ok(Some(node));
                     }
-                    vertices = None;
+                    continue;
                 }
+                vertices = None;
+                records = None;
                 let Some(owner) = input.next() else {
                     return Ok(None);
                 };
                 if owner.kind() == FeatureType::Way {
-                    vertices = Some(WayVertices::new(owner, "Node membership (w)")?);
+                    if intersects_input {
+                        // Input sets hold only nodes with records, so skip vertices without one.
+                        records = Some(owner.feature_nodes()?);
+                    } else {
+                        vertices = Some(WayVertices::new(owner, "Node membership (w)")?);
+                    }
                 }
             }
         })

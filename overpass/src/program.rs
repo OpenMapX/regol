@@ -561,6 +561,7 @@ impl Plan {
                             &stored[membership.reference.as_str()],
                             selection,
                             parent_ways.as_ref(),
+                            !set.intersect.is_empty(),
                             lib,
                             check,
                         )?

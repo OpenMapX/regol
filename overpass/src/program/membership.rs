@@ -76,6 +76,7 @@ impl Membership {
         input: &'q [Feature<'a, S>],
         selection: &Selection,
         parent_ways: Option<&'q PreparedQuery<'a, '_, S>>,
+        intersects_input: bool,
         lib: &Library<S>,
         check: &'q impl Fn() -> Result<(), String>,
     ) -> Result<Candidates<'a, 'q, S>, String>
@@ -84,7 +85,12 @@ impl Membership {
     {
         let remaining_steps = lib.limits().max_traversal_steps;
         if matches!(self.direction, Direction::W) {
-            return Ok(Box::new(ways::nodes(input, remaining_steps, check)));
+            return Ok(Box::new(ways::nodes(
+                input,
+                intersects_input,
+                remaining_steps,
+                check,
+            )));
         }
         if let Some(query) = parent_ways {
             let parents =
@@ -333,6 +339,22 @@ mod tests {
                     "{name}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn intersected_way_membership_skips_recordless_vertices() {
+        let windows = json!([[0.00019, 0.00019, 0.00041, 0.00041]]);
+        let mut children = membership("children", "node", "w", "way", Value::Null);
+        children["intersect"] = json!(["tagged"]);
+        let sets = json!([
+            {"name":"tagged","source":"n[name=First]"},
+            {"name":"way","source":"w[name=\"Geometry-only vertex\"]"},
+            children
+        ]);
+        for data in [WAY_LINKS, WAY_IDS] {
+            let lib = Library::new(data).unwrap();
+            assert_eq!(ids(&lib, windows.clone(), sets.clone(), "children"), ["N1"]);
         }
     }
 
