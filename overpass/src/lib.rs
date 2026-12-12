@@ -230,6 +230,40 @@ mod tests {
     }
 
     #[test]
+    fn id_filter_selects_only_listed() {
+        assert!(compile_request("node(id:0)(0,0,1,1);out;", None).is_err());
+        let lib = Library::new(MONACO).unwrap();
+        let plan = json!({
+            "sets": [{"name": "nodes", "source": "*", "overpass": {
+                "kind": "node", "tags": [], "ids": [0, 1]
+            }}],
+            "show": ["nodes"], "output": "count",
+        });
+        assert!(counts(&lib, plan).is_err_and(|error| error.contains("positive")));
+        let request =
+            compile_request("relation[route](43.72,7.407,43.75,7.44);out body;", None).unwrap();
+        let groups = execute_groups(&lib, request, &|| Ok(())).unwrap();
+        let GroupData::Features(features) = &groups[0].data else {
+            panic!("expected features");
+        };
+        assert!(features.len() > 1);
+        let expected = features[0].id();
+        let query = format!(
+            "[bbox:-90,-180,90,180];relation(id:{})[route];out body;",
+            expected.id
+        );
+        let groups =
+            execute_groups(&lib, compile_request(&query, None).unwrap(), &|| Ok(())).unwrap();
+        let GroupData::Features(features) = &groups[0].data else {
+            panic!("expected features");
+        };
+        assert_eq!(
+            features.iter().map(|f| f.id()).collect::<Vec<_>>(),
+            [expected]
+        );
+    }
+
+    #[test]
     fn overpass_value_regex_searches_text_and_negates_missing_tags() {
         let lib = Library::new(MONACO).unwrap();
         let window = [7.407, 43.72, 7.44, 43.75];

@@ -139,6 +139,7 @@ impl Proximity {
 pub(crate) struct Selection {
     kind: Kind,
     tags: Vec<Tag>,
+    ids: Option<HashSet<u64>>,
     #[serde(default)]
     conditions: Vec<conditions::Condition>,
     #[serde(default)]
@@ -161,6 +162,9 @@ impl Selection {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.ids.as_ref().is_some_and(|ids| ids.contains(&0)) {
+            return Err("Expected a positive unsigned 64-bit id.".into());
+        }
         if let Some(lookup) = &self.named_area
             && (!matches!(self.kind, Kind::Wr)
                 || !self.tags.iter().any(|tag| {
@@ -324,7 +328,12 @@ impl Selection {
     }
 
     pub fn matches<S: Source>(&self, f: Feature<'_, S>, bounds: &[Bounds]) -> regol::Result<bool> {
-        if !self.kind.includes(f.kind()) {
+        if !self.kind.includes(f.kind())
+            || self
+                .ids
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&f.id().id))
+        {
             return Ok(false);
         }
         for tag in &self.tags {
