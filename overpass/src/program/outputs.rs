@@ -16,6 +16,8 @@ pub enum OutputMode {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputDetail {
+    Ids,
+    Tags,
     Body,
     Skel,
 }
@@ -53,6 +55,9 @@ impl Counts {
 pub struct ExecutedGroup<'a, S: Source> {
     pub name: String,
     pub mode: OutputMode,
+    /// Whether the QL `out` statement named `geom` or `center`.
+    pub explicit_mode: bool,
+    pub limit: Option<u32>,
     pub detail: Option<OutputDetail>,
     pub order: Option<OutputOrder>,
     pub data: GroupData<'a, S>,
@@ -70,6 +75,8 @@ pub struct OutputGroup<'a> {
     pub index: usize,
     pub name: &'a str,
     pub mode: OutputMode,
+    pub explicit_mode: bool,
+    pub limit: Option<u32>,
     pub detail: Option<OutputDetail>,
     pub order: Option<OutputOrder>,
     /// Whether this group comes from an explicit ordered output statement.
@@ -171,6 +178,8 @@ impl<'a, S: Source> OutputSink<'a, S> for GroupCollector<'a, S> {
         self.0.push(ExecutedGroup {
             name: group.name.into(),
             mode: group.mode,
+            explicit_mode: group.explicit_mode,
+            limit: group.limit,
             detail: group.detail,
             order: group.order,
             data: counts
@@ -202,6 +211,10 @@ pub(crate) struct OutputStatement {
     pub(super) source: String,
     pub(super) name: String,
     pub(super) mode: OutputMode,
+    /// Whether `out` named `geom` or `center`; false when a plan omits it.
+    #[serde(rename = "explicitMode", default)]
+    pub(super) explicit_mode: bool,
+    pub(super) limit: Option<u32>,
     pub(super) detail: Option<OutputDetail>,
     pub(super) order: Option<OutputOrder>,
 }
@@ -216,7 +229,12 @@ impl OutputStatement {
         {
             return Err("Invalid Overpass output name.".into());
         }
-        if self.mode == OutputMode::Count && (self.detail.is_some() || self.order.is_some()) {
+        if self.mode == OutputMode::Count
+            && (self.explicit_mode
+                || self.detail.is_some()
+                || self.order.is_some()
+                || self.limit.is_some())
+        {
             return Err("Use out count without other output modifiers.".into());
         }
         Ok(())
@@ -248,9 +266,13 @@ impl OutputStatement {
         check: &impl Fn() -> Result<(), String>,
     ) -> Result<Cow<'f, [Feature<'a, S>]>, String> {
         match self.order {
-            None => Ok(Cow::Borrowed(features)),
-            Some(OutputOrder::Asc) => {
+            None if self.limit.is_none() => Ok(Cow::Borrowed(features)),
+            None | Some(OutputOrder::Asc) => {
                 let mut sorted = features.to_vec();
+                if let Some(limit) = self.limit.filter(|&limit| (limit as usize) < sorted.len()) {
+                    sorted.select_nth_unstable_by_key(limit as usize, |f| f.id());
+                    sorted.truncate(limit as usize);
+                }
                 sorted.sort_unstable_by_key(|f| f.id());
                 check()?;
                 Ok(Cow::Owned(sorted))
@@ -261,6 +283,10 @@ impl OutputStatement {
                     check()?;
                     let tile = quadtile(*feature).map_err(|e| format!("{}: {e}", feature.id()))?;
                     sorted.push(((feature.kind(), tile, feature.id()), *feature));
+                }
+                if let Some(limit) = self.limit.filter(|&limit| (limit as usize) < sorted.len()) {
+                    sorted.select_nth_unstable_by_key(limit as usize, |(key, _)| *key);
+                    sorted.truncate(limit as usize);
                 }
                 sorted.sort_unstable_by_key(|(key, _)| *key);
                 check()?;
@@ -284,6 +310,8 @@ impl OutputStatement {
             index,
             name: &self.name,
             mode: self.mode,
+            explicit_mode: self.explicit_mode,
+            limit: self.limit,
             detail: self.detail,
             order: self.order,
             ordered: true,

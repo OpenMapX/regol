@@ -11,7 +11,7 @@ struct Case {
 }
 
 #[test]
-fn compiler_matches_the_live_javascript_oracle() {
+fn compiler_matches_historical_javascript_fixtures() {
     for (i, line) in include_str!("compiler-cases.jsonl").lines().enumerate() {
         let case: Case = serde_json::from_str(line).unwrap();
         let label = format!("case {}\n{}", i + 1, case.text);
@@ -19,8 +19,19 @@ fn compiler_matches_the_live_javascript_oracle() {
         match (case.plan, case.error) {
             (Some(expected), None) => {
                 let actual = actual.unwrap_or_else(|error| panic!("{label}\n{error}"));
+                let mut comparable = actual.clone();
+                // The old JavaScript compiler did not record explicit geometry modes.
+                comparable
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("outputExplicitMode");
+                if let Some(outputs) = comparable.get_mut("outputs").and_then(Value::as_array_mut) {
+                    for output in outputs {
+                        output.as_object_mut().unwrap().remove("explicitMode");
+                    }
+                }
                 assert!(
-                    same_plan(&actual, &expected, false),
+                    same_plan(&comparable, &expected, false),
                     "{label}\nexpected: {expected}\nactual: {actual}"
                 );
                 let viewport = case.viewport.as_deref();

@@ -187,6 +187,49 @@ mod tests {
     }
 
     #[test]
+    fn out_detail_and_geometry_mode() {
+        let lib = Library::new(MONACO).unwrap();
+        let run = |modifiers| {
+            let query = format!("node[amenity](43.72,7.407,43.75,7.44);out {modifiers};");
+            execute_groups(&lib, compile_request(&query, None).unwrap(), &|| Ok(())).unwrap()
+        };
+        let groups = run("center tags");
+        assert_eq!(groups[0].detail, Some(OutputDetail::Tags));
+        assert_eq!(groups[0].mode, OutputMode::Center);
+        assert!(groups[0].explicit_mode);
+        assert_eq!(run("ids")[0].detail, Some(OutputDetail::Ids));
+        for (modifiers, explicit) in [("", false), ("geom", true)] {
+            let groups = run(modifiers);
+            assert_eq!(groups[0].mode, OutputMode::Geom);
+            assert_eq!(groups[0].explicit_mode, explicit);
+        }
+    }
+
+    #[test]
+    fn out_limit_keeps_lowest_ids() {
+        let lib = Library::new(MONACO).unwrap();
+        let run = |modifiers| {
+            let query = format!("node[amenity](43.72,7.407,43.75,7.44);out {modifiers};");
+            let groups =
+                execute_groups(&lib, compile_request(&query, None).unwrap(), &|| Ok(())).unwrap();
+            let GroupData::Features(features) = &groups[0].data else {
+                panic!("expected features");
+            };
+            (
+                groups[0].limit,
+                features.iter().map(|f| f.id()).collect::<Vec<_>>(),
+            )
+        };
+        let (_, mut expected) = run("center");
+        assert!(expected.len() > 3);
+        expected.sort_unstable();
+        expected.truncate(3);
+        let (limit, actual) = run("center 3");
+        assert_eq!(limit, Some(3));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn overpass_value_regex_searches_text_and_negates_missing_tags() {
         let lib = Library::new(MONACO).unwrap();
         let window = [7.407, 43.72, 7.44, 43.75];

@@ -190,6 +190,10 @@ fn write_group<S: Source>(
         output.write_all(b",\"order\":")?;
         serde_json::to_writer(&mut output, &order)?;
     }
+    if let Some(limit) = group.limit {
+        output.write_all(b",\"limit\":")?;
+        serde_json::to_writer(&mut output, &limit)?;
+    }
     match group.data {
         GroupData::Count(counts) => {
             output.write_all(b",\"counts\":")?;

@@ -125,6 +125,12 @@ fn output_cannot_use_a_future_set_or_count_with_spatial_modifiers() {
             json!({"detail": "body"}),
             "without other output modifiers",
         ),
+        (
+            1,
+            "count",
+            json!({"explicitMode": true}),
+            "without other output modifiers",
+        ),
     ] {
         let mut output = json!({"after": after, "source": "nodes", "name": "_", "mode": mode});
         output
@@ -141,4 +147,22 @@ fn output_cannot_use_a_future_set_or_count_with_spatial_modifiers() {
             .unwrap();
         assert!(error.contains(diagnostic), "{error}");
     }
+    let plan = json!({
+        "sets": [{"name": "nodes", "source": "n"}],
+        "show": ["nodes"], "output": "count", "outputExplicitMode": true,
+    });
+    let error = execute_groups(&lib, serde_json::from_value(plan).unwrap(), &|| Ok(()))
+        .err()
+        .unwrap();
+    assert!(error.contains("without other output modifiers"), "{error}");
+    let plan = json!({
+        "sets": [{"name": "nodes", "source": "n"}],
+        "outputs": [{"after": 1, "source": "nodes", "name": "_", "mode": "count"}],
+        "outputExplicitMode": true,
+    });
+    let request = serde_json::from_value(plan).unwrap();
+    assert!(
+        execute_groups(&lib, request, &|| Ok(()))
+            .is_err_and(|error| error.contains("either show() or ordered Overpass outputs"))
+    );
 }
