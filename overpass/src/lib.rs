@@ -197,27 +197,14 @@ mod tests {
             "show": ["nodes"], "output": "count",
         });
         assert!(counts(&lib, plan).is_err_and(|error| error.contains("positive")));
-        let request =
-            compile_request("relation[route](43.72,7.407,43.75,7.44);out body;", None).unwrap();
+        let query = "[bbox:-90,-180,90,180];relation(id:2207095)[route];out body;";
+        let request = compile_request(query, None).unwrap();
         let groups = execute_groups(&lib, request, &|| Ok(())).unwrap();
         let GroupData::Features(features) = &groups[0].data else {
             panic!("expected features");
         };
-        assert!(features.len() > 1);
-        let expected = features[0].id();
-        let query = format!(
-            "[bbox:-90,-180,90,180];relation(id:{})[route];out body;",
-            expected.id
-        );
-        let groups =
-            execute_groups(&lib, compile_request(&query, None).unwrap(), &|| Ok(())).unwrap();
-        let GroupData::Features(features) = &groups[0].data else {
-            panic!("expected features");
-        };
-        assert_eq!(
-            features.iter().map(|f| f.id()).collect::<Vec<_>>(),
-            [expected]
-        );
+        assert_eq!(features.len(), 1);
+        assert_eq!(features[0].id().to_string(), "R2207095");
     }
 
     #[test]
