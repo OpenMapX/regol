@@ -3,7 +3,7 @@
 use super::{
     BuildOptions,
     encode::{Value, number},
-    strings::{FxHashMap, StrMeta, StringPool},
+    strings::{FxHashMap, StrMeta, StringPool, classify_area_key, classify_area_val},
 };
 use std::cmp::Reverse;
 
@@ -48,7 +48,131 @@ pub(super) struct Dictionary {
     pub words: Vec<String>,
     pub schema: Vec<(u16, u16)>,
     codes: FxHashMap<String, u16>,
-    masks: FxHashMap<u16, u32>,
+    code_category: Vec<u32>,
+    code_area_key: Vec<u8>,
+    code_area_val: Vec<u16>,
+    name_code: Option<u16>,
+}
+
+/// Bounded-memory per-worker string frequency counter for two-pass builds.
+///
+/// Tracks exact frequencies for all keys (OSM has ~100K-200K distinct keys
+/// globally) and values, using an adaptive pruning threshold over value-only
+/// entries that guarantees O(1) amortized insertion cost even on Planet (~300M
+/// unique strings) while preserving all frequent values (well below the top-32K
+/// dictionary cutoff) regardless of how many distinct keys exist.
+pub(super) struct BoundedDictCounter {
+    counts: FxHashMap<String, (u64, u64)>,
+    prune_threshold: usize,
+    value_cap: usize,
+    min_val_uses: u64,
+}
+
+const DICT_COUNTER_PRUNE_THRESHOLD: usize = 128_000;
+
+impl BoundedDictCounter {
+    pub(super) fn new() -> Self {
+        Self {
+            counts: FxHashMap::with_capacity_and_hasher(16_384, Default::default()),
+            prune_threshold: DICT_COUNTER_PRUNE_THRESHOLD,
+            value_cap: DICT_COUNTER_PRUNE_THRESHOLD,
+            min_val_uses: 1,
+        }
+    }
+
+    fn prune_bounded(&mut self) {
+        let key_entries = self.counts.values().filter(|&&(keys, _)| keys > 0).count();
+        let val_target = self.value_cap * 3 / 4;
+        // Budget value-only slots independently of distinct keys so a large key
+        // vocabulary never pushes `min_val_uses` up to evict frequent values.
+        while self.counts.len().saturating_sub(key_entries) >= val_target {
+            let cut = self.min_val_uses;
+            self.counts
+                .retain(|_, &mut (keys, uses)| keys > 0 || uses > cut);
+            if self.counts.len().saturating_sub(key_entries) < val_target {
+                break;
+            }
+            self.min_val_uses = if self.min_val_uses < 4 {
+                self.min_val_uses + 1
+            } else {
+                self.min_val_uses.saturating_mul(2)
+            };
+        }
+        self.prune_threshold = key_entries.saturating_add(self.value_cap);
+    }
+
+    #[inline]
+    pub(super) fn observe_counts(&mut self, s: &str, key_uses: u64, val_uses: u64) {
+        let total = key_uses + val_uses;
+        if total == 0 || !is_countable_word(s) {
+            return;
+        }
+        if let Some(entry) = self.counts.get_mut(s) {
+            entry.0 += key_uses;
+            entry.1 += total;
+            return;
+        }
+        if self.counts.len() >= self.prune_threshold {
+            self.prune_bounded();
+        }
+        self.counts.insert(s.to_owned(), (key_uses, total));
+    }
+
+    pub(super) fn merge_from(&mut self, other: Self) {
+        for (k, (keys, uses)) in other.counts {
+            let entry = self.counts.entry(k).or_insert((0, 0));
+            entry.0 += keys;
+            entry.1 += uses;
+        }
+        self.value_cap = self.value_cap.max(DICT_COUNTER_PRUNE_THRESHOLD * 2);
+        if self.counts.len() >= self.prune_threshold.saturating_add(self.value_cap) {
+            self.prune_bounded();
+        }
+    }
+
+    pub(super) fn merge_all(mut counters: Vec<Self>) -> Self {
+        if counters.is_empty() {
+            return Self::new();
+        }
+        while counters.len() > 1 {
+            let mut next = Vec::with_capacity(counters.len().div_ceil(2));
+            let mut it = counters.into_iter();
+            let mut pairs = Vec::with_capacity(it.len() / 2);
+            while let Some(a) = it.next() {
+                if let Some(b) = it.next() {
+                    pairs.push((a, b));
+                } else {
+                    next.push(a);
+                }
+            }
+            let merged: Vec<Self> = std::thread::scope(|scope| {
+                let handles: Vec<_> = pairs
+                    .into_iter()
+                    .map(|(mut a, b)| {
+                        scope.spawn(move || {
+                            a.merge_from(b);
+                            a
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            next.extend(merged);
+            counters = next;
+        }
+        counters.pop().unwrap()
+    }
+
+    pub(super) fn build_dictionary(self, options: BuildOptions) -> Dictionary {
+        let mut pool = StringPool::new();
+        let mut freqs = Vec::with_capacity(self.counts.len());
+        for (word, freq) in self.counts {
+            let (id, is_new) = pool.intern_ex(&word);
+            debug_assert!(is_new && id as usize == freqs.len());
+            freqs.push(freq);
+        }
+        Dictionary::build(&pool, &freqs, options)
+    }
 }
 
 impl Dictionary {
@@ -59,8 +183,12 @@ impl Dictionary {
             words: Vec::new(),
             schema: Vec::new(),
             codes: FxHashMap::default(),
-            masks: FxHashMap::default(),
+            code_category: Vec::new(),
+            code_area_key: Vec::new(),
+            code_area_val: Vec::new(),
+            name_code: None,
         };
+        let mut masks: FxHashMap<u16, u32> = FxHashMap::default();
         for word in [
             "",
             "no",
@@ -77,7 +205,7 @@ impl Dictionary {
             for &key in *keys {
                 let code = dictionary.add(key.to_owned());
                 dictionary.schema.push((code, index as u16 + 1));
-                dictionary.masks.insert(code, 1 << index);
+                masks.insert(code, 1 << index);
             }
         }
         let required_words = dictionary.words.len();
@@ -163,14 +291,60 @@ impl Dictionary {
             else {
                 continue;
             };
-            let bit = dictionary.masks[&dictionary.codes[base]];
+            let bit = masks[&dictionary.codes[base]];
             dictionary
                 .schema
                 .push((code, bit.trailing_zeros() as u16 + 1));
-            dictionary.masks.insert(code, bit);
+            masks.insert(code, bit);
         }
         dictionary.schema.sort_unstable();
+        dictionary.finalize_tables(&masks);
         dictionary
+    }
+
+    fn finalize_tables(&mut self, masks: &FxHashMap<u16, u32>) {
+        self.code_category = vec![0u32; self.words.len()];
+        for (&code, &mask) in masks {
+            self.code_category[usize::from(code)] = mask;
+        }
+        self.code_area_key = self.words.iter().map(|w| classify_area_key(w)).collect();
+        self.code_area_val = self.words.iter().map(|w| classify_area_val(w)).collect();
+        self.name_code = self.key_code("name");
+    }
+
+    #[inline]
+    pub(super) fn key_code(&self, word: &str) -> Option<u16> {
+        self.code(word)
+            .filter(|&c| c != 0 && usize::from(c) < KEY_LIMIT)
+    }
+
+    #[inline]
+    pub(super) fn category_bit_by_code(&self, code: u16) -> u32 {
+        self.code_category
+            .get(usize::from(code))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub(super) fn area_key_rule_by_code(&self, code: u16) -> u8 {
+        self.code_area_key
+            .get(usize::from(code))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub(super) fn area_val_flags_by_code(&self, code: u16) -> u16 {
+        self.code_area_val
+            .get(usize::from(code))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub(super) fn name_code(&self) -> Option<u16> {
+        self.name_code
     }
 
     // Filter the default catalog after enforcing both code limits. This keeps
@@ -200,12 +374,6 @@ impl Dictionary {
         self.codes.get(word).copied()
     }
 
-    #[cfg(test)]
-    pub(super) fn key_code(&self, word: &str) -> Option<u16> {
-        self.code(word)
-            .filter(|&c| c != 0 && usize::from(c) < KEY_LIMIT)
-    }
-
     pub(super) fn str_meta(&self, word: &str) -> StrMeta {
         let dict_code = self.code(word).unwrap_or(u16::MAX);
         let key_code = if dict_code != 0 && usize::from(dict_code) < KEY_LIMIT {
@@ -214,7 +382,7 @@ impl Dictionary {
             u16::MAX
         };
         let category_bit = if dict_code != u16::MAX {
-            self.masks.get(&dict_code).copied().unwrap_or(0)
+            self.category_bit_by_code(dict_code)
         } else {
             0
         };
@@ -224,11 +392,13 @@ impl Dictionary {
             _ => (0, 0),
         };
         StrMeta {
+            category_bit,
+            number_val,
             dict_code,
             key_code,
-            category_bit,
+            area_val_flags: classify_area_val(word),
             number_kind,
-            number_val,
+            area_key_rule: classify_area_key(word),
         }
     }
 
@@ -298,5 +468,24 @@ mod tests {
             assert_eq!(compact.code(word), None);
         }
         Ok(())
+    }
+
+    #[test]
+    fn bounded_dict_counter_preserves_frequent_values_with_many_keys() {
+        let mut counter = BoundedDictCounter::new();
+        // Insert a frequent value-only string first.
+        counter.observe_counts("residential", 0, 50_000);
+        // Exceed DICT_COUNTER_PRUNE_THRESHOLD with distinct keys + singleton values.
+        for i in 0..140_000usize {
+            counter.observe_counts(&format!("custom:key:{i}"), 1, 0);
+        }
+        for i in 0..10_000usize {
+            counter.observe_counts(&format!("rare_val_{i}"), 0, 1);
+        }
+        let dict = counter.build_dictionary(BuildOptions::default());
+        assert!(
+            dict.code("residential").is_some(),
+            "frequent non-key value must survive pruning even with >128K distinct keys"
+        );
     }
 }

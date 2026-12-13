@@ -75,7 +75,7 @@ pub(super) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 pub(super) type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
 #[inline]
-pub(super) fn hash_str(bytes: &[u8]) -> u64 {
+fn hash_str(bytes: &[u8]) -> u64 {
     let mut h = FxHasher::default();
     h.write(bytes);
     h.finish()
@@ -112,10 +112,17 @@ impl StringPool {
         &self.bytes[self.offsets[i]..self.offsets[i + 1]]
     }
 
+    #[inline]
+    fn slot_index(hash: u64, table_len: usize) -> usize {
+        // Fibonacci top-bit mixing spreads short ASCII keys evenly across buckets.
+        let shift = 64 - table_len.trailing_zeros();
+        (hash.wrapping_mul(FX_SEED) >> shift) as usize
+    }
+
     pub(super) fn find(&self, s: &str) -> Option<u32> {
         let hash = hash_str(s.as_bytes());
         let mask = self.table.len() - 1;
-        let mut slot = (hash as usize) & mask;
+        let mut slot = Self::slot_index(hash, self.table.len());
         loop {
             let entry = self.table[slot];
             if entry == 0 {
@@ -133,7 +140,7 @@ impl StringPool {
     pub(super) fn intern_ex(&mut self, s: &str) -> (u32, bool) {
         let hash = hash_str(s.as_bytes());
         let mask = self.table.len() - 1;
-        let mut slot = (hash as usize) & mask;
+        let mut slot = Self::slot_index(hash, self.table.len());
         loop {
             let entry = self.table[slot];
             if entry == 0 {
@@ -167,7 +174,7 @@ impl StringPool {
         let mask = new_cap - 1;
         let mut table = vec![0u32; new_cap];
         for (id, &hash) in self.hashes.iter().enumerate() {
-            let mut slot = (hash as usize) & mask;
+            let mut slot = Self::slot_index(hash, new_cap);
             while table[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
@@ -183,19 +190,104 @@ impl StringPool {
     }
 }
 
-/// Precomputed dictionary and numeric classification for a single interned string.
+pub(super) const AREA_KEY_NONE: u8 = 0;
+const AREA_KEY_ALWAYS: u8 = 1;
+pub(super) const AREA_KEY_TYPE: u8 = 2;
+const AREA_KEY_NATURAL: u8 = 3;
+const AREA_KEY_AEROWAY: u8 = 4;
+const AREA_KEY_WATERWAY: u8 = 5;
+const AREA_KEY_HIGHWAY: u8 = 6;
+const AREA_KEY_RAILWAY: u8 = 7;
+const AREA_KEY_POWER: u8 = 8;
+const AREA_KEY_BARRIER: u8 = 9;
+const AREA_KEY_MAN_MADE: u8 = 10;
+pub(super) const AREA_KEY_AREA: u8 = 11;
+
+pub(super) const AVAL_NO: u16 = 1 << 0;
+pub(super) const AVAL_YES: u16 = 1 << 1;
+pub(super) const AVAL_TYPE: u16 = 1 << 2;
+const AVAL_NATURAL_EXCL: u16 = 1 << 3;
+const AVAL_AEROWAY_EXCL: u16 = 1 << 4;
+const AVAL_WATERWAY: u16 = 1 << 5;
+const AVAL_HIGHWAY: u16 = 1 << 6;
+const AVAL_RAILWAY: u16 = 1 << 7;
+const AVAL_POWER: u16 = 1 << 8;
+const AVAL_BARRIER: u16 = 1 << 9;
+const AVAL_MAN_MADE_EXCL: u16 = 1 << 10;
+
+#[inline]
+pub(super) fn matches_area_rule(rule: u8, vf: u16) -> bool {
+    match rule {
+        AREA_KEY_ALWAYS | AREA_KEY_AREA => true,
+        AREA_KEY_TYPE => (vf & AVAL_TYPE) != 0,
+        AREA_KEY_NATURAL => (vf & AVAL_NATURAL_EXCL) == 0,
+        AREA_KEY_AEROWAY => (vf & AVAL_AEROWAY_EXCL) == 0,
+        AREA_KEY_WATERWAY => (vf & AVAL_WATERWAY) != 0,
+        AREA_KEY_HIGHWAY => (vf & AVAL_HIGHWAY) != 0,
+        AREA_KEY_RAILWAY => (vf & AVAL_RAILWAY) != 0,
+        AREA_KEY_POWER => (vf & AVAL_POWER) != 0,
+        AREA_KEY_BARRIER => (vf & AVAL_BARRIER) != 0,
+        AREA_KEY_MAN_MADE => (vf & AVAL_MAN_MADE_EXCL) == 0,
+        _ => false,
+    }
+}
+
+#[inline]
+pub(super) fn classify_area_key(word: &str) -> u8 {
+    match word {
+        "building" | "building:part" | "landuse" | "leisure" | "amenity" | "shop" | "tourism"
+        | "historic" | "office" | "place" | "area:highway" | "military" | "public_transport"
+        | "craft" | "boundary" | "golf" | "indoor" | "ruins" => AREA_KEY_ALWAYS,
+        "area" => AREA_KEY_AREA,
+        "type" => AREA_KEY_TYPE,
+        "natural" => AREA_KEY_NATURAL,
+        "aeroway" => AREA_KEY_AEROWAY,
+        "waterway" => AREA_KEY_WATERWAY,
+        "highway" => AREA_KEY_HIGHWAY,
+        "railway" => AREA_KEY_RAILWAY,
+        "power" => AREA_KEY_POWER,
+        "barrier" => AREA_KEY_BARRIER,
+        "man_made" => AREA_KEY_MAN_MADE,
+        _ => AREA_KEY_NONE,
+    }
+}
+
+#[inline]
+pub(super) fn classify_area_val(word: &str) -> u16 {
+    match word {
+        "no" => AVAL_NO,
+        "yes" => AVAL_YES,
+        "multipolygon" | "boundary" => AVAL_TYPE,
+        "coastline" | "cliff" | "ridge" | "arete" | "tree_row" => AVAL_NATURAL_EXCL,
+        "taxiway" => AVAL_AEROWAY_EXCL,
+        "riverbank" | "dock" | "boatyard" | "dam" => AVAL_WATERWAY,
+        "services" | "rest_area" | "escape" | "elevator" => AVAL_HIGHWAY,
+        "platform" | "station" | "turntable" | "roundhouse" => AVAL_RAILWAY,
+        "plant" | "substation" | "generator" | "transformer" => AVAL_POWER,
+        "hedge" | "city_wall" | "ditch" | "retaining_wall" | "wall" | "spikes" => AVAL_BARRIER,
+        "cutline" | "embankment" | "pipeline" => AVAL_MAN_MADE_EXCL,
+        _ => 0,
+    }
+}
+
+/// Precomputed dictionary, numeric, and area-rule classification for a single
+/// interned string (packed cleanly into 16 bytes).
 #[derive(Clone, Copy)]
 pub(super) struct StrMeta {
+    /// Category index bitmask (`0` if not an indexed key).
+    pub category_bit: u32,
+    /// Numeric payload (`u16` for Narrow, `u32` for Wide).
+    pub number_val: u32,
     /// Global dictionary code, or `u16::MAX` if not in the global dictionary.
     pub dict_code: u16,
     /// Global dictionary key code (`1..8191`), or `u16::MAX` if local key.
     pub key_code: u16,
-    /// Category index bitmask (`0` if not an indexed key).
-    pub category_bit: u32,
+    /// Precomputed area-value bitflags (`AVAL_*`).
+    pub area_val_flags: u16,
     /// Pre-parsed numeric tag value kind: `0` = text, `1` = Narrow, `2` = Wide.
     pub number_kind: u8,
-    /// Numeric payload (`u16` for Narrow, `u32` for Wide).
-    pub number_val: u32,
+    /// Precomputed area-key rule (`AREA_KEY_*`).
+    pub area_key_rule: u8,
 }
 
 impl StrMeta {

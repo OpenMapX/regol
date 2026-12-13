@@ -1,15 +1,22 @@
 //! Compile an OSM PBF snapshot into a new GOL 2.0 library.
+mod compact_nodes;
 mod dictionary;
 mod directory;
 mod encode;
+mod external;
 mod pbf;
 mod spill;
 mod stage;
 mod store;
 mod strings;
+mod tags;
 
 use anyhow::{Context, Result, ensure};
-use std::{fs::File, io::BufReader, path::Path};
+use std::{
+    fs::File,
+    io::{BufReader, Seek, SeekFrom},
+    path::Path,
+};
 use tempfile::NamedTempFile;
 
 /// Objects written and geometry or references omitted during compilation.
@@ -120,35 +127,45 @@ pub fn build_pbf_with_layout(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let input =
+    let mut input =
         File::open(input.as_ref()).with_context(|| format!("open {}", input.as_ref().display()))?;
     let pbf_bytes = input.metadata().map(|m| m.len()).unwrap_or(0);
     let budget = spill::MemoryBudget::new(parent, options.memory_limit_bytes, pbf_bytes);
-    let (header, raw) =
-        pbf::read(BufReader::with_capacity(256 * 1024, input), &budget).context("read OSM PBF")?;
-    let dictionary = raw.build_dictionary(options);
-    let (dataset, mut report) =
-        stage::resolve(raw, &dictionary, &budget).context("resolve OSM references")?;
-    let (directory, placement) = directory::Directory::build(
-        &dataset,
-        options.target_tile_bytes,
-        options.max_duplicate_tiles,
-        zooms,
-        &budget,
-    )?;
     let mut file = NamedTempFile::new_in(parent)?;
-    report.tiles = store::write_parallel(
-        file.as_file_mut(),
-        &dataset,
-        &placement,
-        directory,
-        &header,
-        &dictionary,
-        options,
-        &budget,
-    )?;
-    drop(placement);
-    drop(dataset);
+    let report = if budget.started_spilling() {
+        external::build_external(input, file.as_file_mut(), options, zooms, &budget)?
+    } else {
+        match pbf::read(BufReader::with_capacity(256 * 1024, &mut input), &budget) {
+            Ok((header, raw)) => {
+                let dictionary = raw.build_dictionary(options);
+                let (dataset, mut report) =
+                    stage::resolve(raw, &dictionary).context("resolve OSM references")?;
+                let (directory, placement) = directory::Directory::build(
+                    &dataset,
+                    options.target_tile_bytes,
+                    options.max_duplicate_tiles,
+                    zooms,
+                    &budget,
+                )?;
+                report.tiles = store::write_parallel(
+                    file.as_file_mut(),
+                    &dataset,
+                    &placement,
+                    directory,
+                    &header,
+                    &dictionary,
+                    options,
+                    &budget,
+                )?;
+                report
+            }
+            Err(err) if err.chain().any(|e| e.is::<spill::BudgetExceeded>()) => {
+                input.seek(SeekFrom::Start(0))?;
+                external::build_external(input, file.as_file_mut(), options, zooms, &budget)?
+            }
+            Err(err) => return Err(err).context("read OSM PBF"),
+        }
+    };
     drop(budget);
     file.as_file().sync_all()?;
     file.persist_noclobber(output)
@@ -173,11 +190,19 @@ pub(super) fn worker_count() -> usize {
 
 #[inline]
 fn varint(buf: &mut Vec<u8>, mut value: u64) {
-    while value >= 128 {
-        buf.push(value as u8 | 128);
-        value >>= 7;
+    if value < 128 {
+        buf.push(value as u8);
+        return;
     }
-    buf.push(value as u8);
+    let mut tmp = [0u8; 10];
+    let mut len = 0usize;
+    while value >= 128 {
+        tmp[len] = (value as u8) | 128;
+        value >>= 7;
+        len += 1;
+    }
+    tmp[len] = value as u8;
+    buf.extend_from_slice(&tmp[..len + 1]);
 }
 
 #[inline]
@@ -208,16 +233,15 @@ mod tests {
         raw.add_way(11, &Tags::default(), vec![2, 1])?;
         raw.add_way(12, &Tags::default(), vec![3, 4, 99])?;
         let dictionary = raw.build_dictionary(BuildOptions::default());
-        let (dataset, report) =
-            stage::resolve(raw, &dictionary, &spill::MemoryBudget::unlimited())?;
+        let (dataset, report) = stage::resolve(raw, &dictionary)?;
         assert_eq!(report.omitted_ways, 1);
         let mut orphans = Vec::new();
         for fi in 0..dataset.way_base {
-            let f = dataset.feature(fi)?;
+            let f = dataset.feature(fi);
             let tags: Vec<(String, String)> = dataset
-                .feature_tags_vec(fi)?
-                .into_iter()
-                .map(|(k, v)| {
+                .feature_tags(&f)
+                .iter()
+                .map(|&(k, v)| {
                     (
                         dataset.strings.get(k).to_owned(),
                         dataset.strings.get(v).to_owned(),
@@ -265,7 +289,7 @@ mod tests {
             raw.add_node(id, id as f64 / 10000.0, 0.0, &tags)?;
         }
         let dictionary = raw.build_dictionary(BuildOptions::default());
-        let (dataset, _) = stage::resolve(raw, &dictionary, &spill::MemoryBudget::unlimited())?;
+        let (dataset, _) = stage::resolve(raw, &dictionary)?;
         let (directory, placement) =
             directory::Directory::with_target(&dataset, u64::MAX, TileZooms::Consecutive)?;
         let path = temp.path().join("indexed.gol");
@@ -363,7 +387,7 @@ mod tests {
             )?;
         }
         let dictionary = raw.build_dictionary(BuildOptions::default());
-        let (dataset, _) = stage::resolve(raw, &dictionary, &spill::MemoryBudget::unlimited())?;
+        let (dataset, _) = stage::resolve(raw, &dictionary)?;
         let (directory, placement) =
             directory::Directory::with_target(&dataset, u64::MAX, TileZooms::Consecutive)?;
         let path = dir.path().join("leaves.gol");
@@ -406,7 +430,7 @@ mod tests {
             }
         }
         let dictionary = raw.build_dictionary(BuildOptions::default());
-        let (dataset, _) = stage::resolve(raw, &dictionary, &spill::MemoryBudget::unlimited())?;
+        let (dataset, _) = stage::resolve(raw, &dictionary)?;
         let (directory, placement) =
             directory::Directory::with_target(&dataset, 1, TileZooms::Even)?;
         assert_eq!(directory.words[2], 0xffff);
@@ -511,7 +535,7 @@ mod tests {
             &spill::MemoryBudget::unlimited(),
         )?;
         let dictionary = raw.build_dictionary(BuildOptions::default());
-        let (dataset, _) = stage::resolve(raw, &dictionary, &spill::MemoryBudget::unlimited())?;
+        let (dataset, _) = stage::resolve(raw, &dictionary)?;
         let (directory, placement) = directory::Directory::with_target(&dataset, 1, zooms)?;
         let path = dir.path().join("tiled.gol");
         let count = store::write(
@@ -567,8 +591,63 @@ mod tests {
         Ok(())
     }
 
+    type FeatureDump = (
+        String,
+        bool,
+        Bounds,
+        Vec<(String, String)>,
+        Vec<u64>,
+        Vec<(String, String)>,
+        Vec<u64>,
+    );
+
+    fn dump_library<S: crate::source::Source>(lib: &Library<S>) -> crate::Result<Vec<FeatureDump>> {
+        let mut rows = Vec::new();
+        for feat in lib.features() {
+            let f = feat?;
+            let mut tags: Vec<(String, String)> = f
+                .tags()?
+                .map(|t| {
+                    let t = t?;
+                    Ok((t.key.into_owned(), t.value.to_string()))
+                })
+                .collect::<crate::Result<_>>()?;
+            tags.sort();
+            let fnodes = if f.kind() == FeatureType::Way {
+                f.feature_nodes()?
+                    .map(|n| n.map(|n| n.id().id))
+                    .collect::<crate::Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            let members = if f.kind() == FeatureType::Relation {
+                f.members()?
+                    .map(|m| m.map(|m| (m.feature.id().to_string(), m.role.into_owned())))
+                    .collect::<crate::Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            let parents = f
+                .parent_relations()?
+                .map(|p| p.map(|p| p.id().id))
+                .collect::<crate::Result<Vec<_>>>()?;
+            rows.push((
+                f.id().to_string(),
+                f.is_area(),
+                f.bounds()?,
+                tags,
+                fnodes,
+                members,
+                parents,
+            ));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows)
+    }
+
     #[test]
     fn spilled_build_matches_in_memory_across_fixtures_and_duplication() -> Result<()> {
+        let _lock = EXTERNAL_TEST_FLAGS_LOCK.lock().unwrap();
         let dir = tempfile::tempdir()?;
         let fixtures: &[(&str, &[u8], u64, usize)] = &[
             (
@@ -629,52 +708,9 @@ mod tests {
             let spill_lib = Library::open(&spill_path)?;
             spill_lib.check_integrity()?;
 
-            let snapshot = |lib: &Library<_>| -> crate::Result<Vec<_>> {
-                let mut rows = Vec::new();
-                for feat in lib.features() {
-                    let f = feat?;
-                    let mut tags: Vec<(String, String)> = f
-                        .tags()?
-                        .map(|t| {
-                            let t = t?;
-                            Ok((t.key.into_owned(), t.value.to_string()))
-                        })
-                        .collect::<crate::Result<_>>()?;
-                    tags.sort();
-                    let fnodes = if f.kind() == FeatureType::Way {
-                        f.feature_nodes()?
-                            .map(|n| n.map(|n| n.id().id))
-                            .collect::<crate::Result<Vec<_>>>()?
-                    } else {
-                        Vec::new()
-                    };
-                    let members = if f.kind() == FeatureType::Relation {
-                        f.members()?
-                            .map(|m| m.map(|m| (m.feature.id().to_string(), m.role.into_owned())))
-                            .collect::<crate::Result<Vec<_>>>()?
-                    } else {
-                        Vec::new()
-                    };
-                    let parents = f
-                        .parent_relations()?
-                        .map(|p| p.map(|p| p.id().id))
-                        .collect::<crate::Result<Vec<_>>>()?;
-                    rows.push((
-                        f.id().to_string(),
-                        f.bounds()?,
-                        tags,
-                        fnodes,
-                        members,
-                        parents,
-                    ));
-                }
-                rows.sort_by(|a, b| a.0.cmp(&b.0));
-                Ok(rows)
-            };
-
             assert_eq!(
-                snapshot(&mem_lib)?,
-                snapshot(&spill_lib)?,
+                dump_library(&mem_lib)?,
+                dump_library(&spill_lib)?,
                 "spilled build output diverged from in-memory build for {name}"
             );
         }
@@ -685,132 +721,52 @@ mod tests {
     fn spilled_build_external_merges_unsorted_nodes_and_rejects_duplicates() -> Result<()> {
         let dir = tempfile::tempdir()?;
 
-        // Build a synthetic RawStage with 100,000 reversed-ID nodes (1.6 MiB > 1 MiB
-        // minimum sort buffer) across two workers so DiskNodeStore must execute
-        // multi-run external k-way merge sort.
-        let make_unsorted = |include_dup: bool| -> Result<(spill::MemoryBudget, stage::RawStage)> {
+        // Feed 100,000 reversed-ID nodes (1.6 MiB > 1 MiB minimum sort buffer)
+        // across two chunks so CompactNodeBuilder executes multi-run external k-way merge sort.
+        let build_unsorted = |include_dup: bool| -> Result<compact_nodes::CompactNodeStore> {
             let budget = spill::MemoryBudget::force_spill_in(dir.path(), 0);
-            let sink = spill::RawSpillSink::new();
-
-            let mut w0 = stage::WorkerStage::new();
-            let k_name = w0.intern("name");
-            let v_pin = w0.intern("pin");
-            w0.count(k_name, true);
-            w0.count(v_pin, false);
-            let mut nodes0 = Vec::with_capacity(50_000);
+            let mut builder = compact_nodes::CompactNodeBuilder::new();
+            let mut chunk0 = Vec::with_capacity(50_000);
             for i in (50_001..=100_000i64).rev() {
-                nodes0.push(stage::RawNode {
+                chunk0.push(stage::RawNode {
                     id: i,
                     x: (i as i32) * 10,
                     y: (i as i32) * 5,
                 });
             }
-            w0.node_chunks.push((0, false, nodes0));
-            let tag_start = w0.next_tag_offset();
-            w0.tags.push((k_name, v_pin));
-            w0.tagged_nodes.push(stage::RawTaggedNode {
-                id: 75_000,
-                tag_start,
-                tag_len: 1,
-            });
-            w0.maybe_spill(&budget, &sink, true)?;
+            builder.push_seq(0, false, chunk0, &budget)?;
 
-            let mut w1 = stage::WorkerStage::new();
-            let k_hw1 = w1.intern("highway");
-            let v_path1 = w1.intern("path");
-            w1.count(k_hw1, true);
-            w1.count(v_path1, false);
-            let mut nodes1 = Vec::with_capacity(50_001);
+            let mut chunk1 = Vec::with_capacity(50_001);
             for i in (1..=50_000i64).rev() {
-                nodes1.push(stage::RawNode {
+                chunk1.push(stage::RawNode {
                     id: i,
                     x: (i as i32) * 10,
                     y: (i as i32) * 5,
                 });
             }
             if include_dup {
-                nodes1.push(stage::RawNode {
+                chunk1.push(stage::RawNode {
                     id: 75_000,
                     x: 1,
                     y: 2,
                 });
             }
-            w1.node_chunks.push((1, false, nodes1));
-            let way_tag_start = w1.next_tag_offset();
-            w1.tags.push((k_hw1, v_path1));
-            w1.way_refs.extend_from_slice(&[1, 75_000, 100_000]);
-            w1.ways.push(stage::RawWay {
-                id: 500,
-                tag_start: way_tag_start,
-                ref_start: 0,
-                tag_len: 1,
-                ref_len: 3,
-            });
-            w1.maybe_spill(&budget, &sink, true)?;
-
-            Ok((budget, stage::RawStage::from_workers(vec![w0, w1], sink)))
+            builder.push_seq(1, false, chunk1, &budget)?;
+            builder.finish(&budget)
         };
 
-        let opts = BuildOptions::default();
-        let (budget, raw) = make_unsorted(false)?;
-        let dictionary = raw.build_dictionary(opts);
-        let (dataset, report) = stage::resolve(raw, &dictionary, &budget)?;
-        // 100,000 nodes minus 2 untagged way-only nodes (1, 100_000) + 1 way = 99,999.
-        assert_eq!(report.features, 99_999);
-        let (directory, placement) = directory::Directory::build(
-            &dataset,
-            opts.target_tile_bytes,
-            opts.max_duplicate_tiles,
-            TileZooms::Consecutive,
-            &budget,
-        )?;
-        let path = dir.path().join("external-sorted.gol");
-        store::write_parallel(
-            &mut File::create(&path)?,
-            &dataset,
-            &placement,
-            directory,
-            &pbf::Header::default(),
-            &dictionary,
-            opts,
-            &budget,
-        )?;
-        drop(dataset);
-        drop(budget);
-
-        let lib = Library::open(&path)?;
-        lib.check_integrity()?;
-        let mut saw_way = false;
-        let mut saw_tagged = false;
-        let mut saw_way_only_untagged = false;
-        let mut count = 0usize;
-        for feat in lib.features() {
-            let f = feat?;
+        let store = build_unsorted(false)?;
+        assert_eq!(store.len, 100_000);
+        let mut count = 0u64;
+        store.for_each_xy_in_chunk_range(0, store.num_chunks(), |nidx, x, y| {
+            let expected_id = (nidx + 1) as i32;
+            assert_eq!((x, y), (expected_id * 10, expected_id * 5));
             count += 1;
-            if f.kind() == FeatureType::Way && f.id().id == 500 {
-                saw_way = true;
-                assert_eq!(f.bounds()?, Bounds::new(10, 5, 1_000_000, 500_000)?);
-                let fnodes = f
-                    .feature_nodes()?
-                    .map(|n| n.map(|n| n.id().id))
-                    .collect::<crate::Result<Vec<_>>>()?;
-                assert_eq!(fnodes, vec![75_000]);
-            } else if f.kind() == FeatureType::Node && f.id().id == 75_000 {
-                saw_tagged = true;
-                assert_eq!(
-                    f.bounds()?,
-                    Bounds::new(750_000, 375_000, 750_000, 375_000)?
-                );
-            } else if f.kind() == FeatureType::Node && (f.id().id == 1 || f.id().id == 100_000) {
-                saw_way_only_untagged = true;
-            }
-        }
-        assert_eq!(count, 99_999);
-        assert!(saw_way && saw_tagged && !saw_way_only_untagged);
+            Ok(())
+        })?;
+        assert_eq!(count, 100_000);
 
-        let (dup_budget, dup_raw) = make_unsorted(true)?;
-        let dup_dict = dup_raw.build_dictionary(BuildOptions::default());
-        let err = match stage::resolve(dup_raw, &dup_dict, &dup_budget) {
+        let err = match build_unsorted(true) {
             Ok(_) => panic!("expected duplicate node ID to fail in external merge"),
             Err(err) => err,
         };
@@ -818,6 +774,573 @@ mod tests {
             err.to_string().contains("duplicate OSM node ID 75000"),
             "unexpected error: {err:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fast_mercator_projection_is_bit_exact() -> Result<()> {
+        use crate::coordinates::WORLD_WIDTH as WIDTH;
+        let reference_y = |lat: f64| -> i32 {
+            let lat = lat.clamp(-85.05112878, 85.051128776);
+            (((lat + 90.0) * std::f64::consts::PI / 360.0).tan().ln() * WIDTH
+                / std::f64::consts::TAU)
+                .round() as i32
+        };
+        // Sweep 200,000 latitudes uniformly across [-90, 90] plus dense polar edge sweeps.
+        for i in 0..=200_000 {
+            let lat = -90.0 + (i as f64) * (180.0 / 200_000.0);
+            let (_, y) = stage::project(1, 0.0, lat)?;
+            assert_eq!(y, reference_y(lat), "lat={lat}");
+        }
+        for i in 0..=10_000 {
+            let lat = 85.0 + (i as f64) * (0.06 / 10_000.0);
+            let (_, y_pos) = stage::project(1, 0.0, lat)?;
+            let (_, y_neg) = stage::project(1, 0.0, -lat)?;
+            assert_eq!(y_pos, reference_y(lat), "lat={lat}");
+            assert_eq!(y_neg, reference_y(-lat), "lat=-{lat}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn branchless_morton_cell_matches_reference() {
+        let reference = |bbox: [i32; 4]| -> u32 {
+            let col = |x: i32| x as u32 ^ (1 << 31);
+            let row = |y: i32| !col(y);
+            let (west, south, east, north) =
+                (col(bbox[0]), row(bbox[1]), col(bbox[2]), row(bbox[3]));
+            let depth = ((west ^ east) | (north ^ south)).leading_zeros().min(12);
+            let mut key = 1u32;
+            for bit in (32 - depth..32).rev() {
+                key = (key << 2) | (((north >> bit) & 1) << 1) | ((west >> bit) & 1);
+            }
+            key
+        };
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_i32 = || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x2545_f491_4f6c_dd1d) as i32
+        };
+        for _ in 0..20_000 {
+            let (a, b) = (next_i32(), next_i32());
+            let (c, d) = (next_i32(), next_i32());
+            let bbox = [a.min(b), c.min(d), a.max(b), c.max(d)];
+            assert_eq!(directory::cell(bbox), reference(bbox), "bbox={bbox:?}");
+        }
+        for bbox in [
+            [i32::MIN, i32::MIN, i32::MAX, i32::MAX],
+            [0, 0, 0, 0],
+            [i32::MIN, i32::MAX, i32::MIN, i32::MAX],
+            [i32::MAX, i32::MIN, i32::MAX, i32::MIN],
+        ] {
+            assert_eq!(directory::cell(bbox), reference(bbox), "bbox={bbox:?}");
+        }
+    }
+
+    #[test]
+    fn compact_node_store_round_trips_sorted_unsorted_and_sparse_lookups() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let budget = spill::MemoryBudget::force_spill_in(dir.path(), 0);
+
+        // Unsorted multi-chunk input with > 10,000 nodes (spans 3 compact chunks).
+        let mut builder = compact_nodes::CompactNodeBuilder::new();
+        let mut chunk0 = Vec::new();
+        for i in (5_001..=10_000i64).rev() {
+            chunk0.push(stage::RawNode {
+                id: i * 3,
+                x: (i as i32) * 100 - 500_000,
+                y: -(i as i32) * 77 + 200_000,
+            });
+        }
+        let mut chunk1 = Vec::new();
+        for i in (1..=5_000i64).rev() {
+            chunk1.push(stage::RawNode {
+                id: i * 3,
+                x: (i as i32) * 100 - 500_000,
+                y: -(i as i32) * 77 + 200_000,
+            });
+        }
+        builder.push_seq(0, false, chunk0, &budget)?;
+        builder.push_seq(1, false, chunk1, &budget)?;
+        let store = builder.finish(&budget)?;
+        assert_eq!(store.len, 10_000);
+        assert_eq!(store.num_chunks(), 3);
+
+        // Sparse mini-block resolution across chunk 1 (indices 4096..8192).
+        let mut raw_buf = Vec::new();
+        let reqs = [
+            (4100 * 3, 1u32),
+            (6000 * 3, 2u32),
+            (8191 * 3, 3u32),
+            (8192 * 3, 4u32),
+        ];
+        let mut found = Vec::new();
+        store.resolve_chunk_reqs(1, &reqs, &mut raw_buf, |p, nidx, n| {
+            found.push((p, nidx, n.id, n.x, n.y));
+            Ok(())
+        })?;
+        assert_eq!(
+            found,
+            vec![
+                (
+                    1,
+                    4099,
+                    4100 * 3,
+                    4100 * 100 - 500_000,
+                    -4100 * 77 + 200_000
+                ),
+                (
+                    2,
+                    5999,
+                    6000 * 3,
+                    6000 * 100 - 500_000,
+                    -6000 * 77 + 200_000
+                ),
+                (
+                    3,
+                    8190,
+                    8191 * 3,
+                    8191 * 100 - 500_000,
+                    -8191 * 77 + 200_000
+                ),
+                (
+                    4,
+                    8191,
+                    8192 * 3,
+                    8192 * 100 - 500_000,
+                    -8192 * 77 + 200_000
+                ),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_node_store_id_rank_dense_sparse_and_negative_ids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let budget = spill::MemoryBudget::force_spill_in(dir.path(), 0);
+
+        // Mix negative IDs, a dense 65K block (>4224 IDs), sparse blocks, and a far-away ID
+        // (>4M hi-blocks away so `direct_table` falls back to binary search on `block_his`).
+        let mut expected: Vec<stage::RawNode> = Vec::new();
+        for id in [-10_000_000i64, -500, -1, 0, 1, 7] {
+            expected.push(stage::RawNode {
+                id,
+                x: (id as i32).wrapping_mul(13),
+                y: (id as i32).wrapping_mul(-17),
+            });
+        }
+        // Dense block in hi = (100_000 >> 16): 5,000 IDs within one 65,536-ID window.
+        let dense_base = 1i64 << 20;
+        for k in 0..5_000i64 {
+            let id = dense_base + k * 5;
+            expected.push(stage::RawNode {
+                id,
+                x: 1_000_000 + (k as i32) * 31,
+                y: -2_000_000 + (k as i32) * 19,
+            });
+        }
+        // Far-away ID beyond 4,000,000 65K blocks.
+        let far_id = 10_000_000_000_000i64;
+        expected.push(stage::RawNode {
+            id: far_id,
+            x: 42,
+            y: -99,
+        });
+
+        for use_id_rank in [false, true] {
+            let mut builder = compact_nodes::CompactNodeBuilder::new_with_id_rank(use_id_rank);
+            builder.push_seq(0, true, expected.clone(), &budget)?;
+            let store = builder.finish(&budget)?;
+            assert_eq!(store.len, expected.len() as u64);
+            assert_eq!(store.has_id_rank(), use_id_rank);
+
+            // Verify `lookup_nidx` + `decode_xy_chunk_from_slice` when `id_rank` is enabled.
+            if use_id_rank {
+                for (i, n) in expected.iter().enumerate() {
+                    assert_eq!(store.lookup_nidx(n.id), Some(i as u64));
+                }
+                assert_eq!(store.lookup_nidx(-999_999), None);
+                assert_eq!(store.lookup_nidx(dense_base + 1), None);
+                assert_eq!(store.lookup_nidx(far_id + 1), None);
+            }
+
+            // Verify `for_each_xy_in_chunk_range` round-trips every coordinate.
+            let mut got_xy = Vec::with_capacity(expected.len());
+            store.for_each_xy_in_chunk_range(0, store.num_chunks(), |nidx, x, y| {
+                got_xy.push((nidx, x, y));
+                Ok(())
+            })?;
+            assert_eq!(got_xy.len(), expected.len());
+            for (i, &(nidx, x, y)) in got_xy.iter().enumerate() {
+                assert_eq!(nidx, i as u64);
+                assert_eq!((x, y), (expected[i].x, expected[i].y));
+            }
+
+            // Verify `for_each_surviving_in_chunk` round-trips IDs and coordinates.
+            // `build_node_rank` keeps nodes where `is_feature || !used_by_way`,
+            // so mark every node as used by a way and only every 7th node as a feature.
+            let surv = compact_nodes::AtomicBitSet::new(store.len);
+            let used = compact_nodes::AtomicBitSet::new(store.len);
+            for i in 0..expected.len() {
+                used.set(i as u64);
+                if i % 7 == 0 {
+                    surv.set(i as u64);
+                }
+            }
+            let rank = compact_nodes::build_node_rank(&surv, &used)?;
+            let mut got_surv = Vec::new();
+            store.for_each_surviving_in_chunk_range(
+                0,
+                store.num_chunks(),
+                &rank,
+                |nidx, fidx, rn| {
+                    got_surv.push((nidx, fidx, rn.id, rn.x, rn.y));
+                    Ok(())
+                },
+            )?;
+            let exp_surv: Vec<_> = (0..expected.len())
+                .step_by(7)
+                .enumerate()
+                .map(|(fidx, i)| {
+                    (
+                        i as u64,
+                        fidx as u32,
+                        expected[i].id,
+                        expected[i].x,
+                        expected[i].y,
+                    )
+                })
+                .collect();
+            assert_eq!(got_surv, exp_surv);
+        }
+        Ok(())
+    }
+
+    static EXTERNAL_TEST_FLAGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn single_sweep_stage4_matches_in_memory_on_all_fixtures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fixtures: &[(&str, &[u8], u64, usize, TileZooms)] = &[
+            (
+                "builder",
+                include_bytes!("../../tests/fixtures/builder.osm.pbf"),
+                16 * 1024,
+                1,
+                TileZooms::Consecutive,
+            ),
+            (
+                "stress",
+                include_bytes!("../../tests/fixtures/stress.osm.pbf"),
+                16 * 1024,
+                16,
+                TileZooms::Consecutive,
+            ),
+            (
+                "coincident",
+                include_bytes!("../../tests/fixtures/coincident.osm.pbf"),
+                4 * 1024,
+                4,
+                TileZooms::Even,
+            ),
+            (
+                "geometry",
+                include_bytes!("../../tests/fixtures/geometry.osm.pbf"),
+                8 * 1024,
+                4,
+                TileZooms::Consecutive,
+            ),
+        ];
+
+        let _lock = EXTERNAL_TEST_FLAGS_LOCK.lock().unwrap();
+        struct ResetFlag;
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                external::FORCE_SINGLE_SWEEP_STAGE4
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        external::FORCE_SINGLE_SWEEP_STAGE4.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _guard = ResetFlag;
+
+        for &(name, pbf_bytes, target_tile_bytes, max_dup, zooms) in fixtures {
+            let src = dir.path().join(format!("{name}.osm.pbf"));
+            std::fs::write(&src, pbf_bytes)?;
+            let mem_path = dir.path().join(format!("{name}-mem.gol"));
+            let ss_path = dir.path().join(format!("{name}-ss.gol"));
+
+            let mem_rep = build_pbf_with_layout(
+                &src,
+                &mem_path,
+                BuildOptions {
+                    target_tile_bytes,
+                    max_duplicate_tiles: max_dup,
+                    memory_limit_bytes: None,
+                    ..Default::default()
+                },
+                zooms,
+            )?;
+
+            // Use `external::build_external` with a 32 MiB budget so `NodeIdRank` is
+            // enabled (`use_id_rank = true`) and `FORCE_SINGLE_SWEEP_STAGE4` runs Phases 4.1-4.3!
+            let budget = spill::MemoryBudget::force_spill_in(dir.path(), 32 * 1024 * 1024);
+            let mut ss_out = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&ss_path)?;
+            let ss_rep = external::build_external(
+                std::fs::File::open(&src)?,
+                &mut ss_out,
+                BuildOptions {
+                    target_tile_bytes,
+                    max_duplicate_tiles: max_dup,
+                    memory_limit_bytes: Some(32 * 1024 * 1024),
+                    ..Default::default()
+                },
+                zooms,
+                &budget,
+            )?;
+            assert_eq!(
+                mem_rep, ss_rep,
+                "Single-Sweep BuildReport mismatch on {name}"
+            );
+
+            let mem_lib = Library::open(&mem_path)?;
+            let ss_lib = Library::open(&ss_path)?;
+            ss_lib.check_integrity()?;
+            let mut mem_ids: Vec<(FeatureType, u64, [i32; 4])> = mem_lib
+                .features()
+                .map(|r| {
+                    let f = r?;
+                    let b = f.bounds()?;
+                    Ok((f.kind(), f.id().id, [b.min.x, b.min.y, b.max.x, b.max.y]))
+                })
+                .collect::<crate::Result<_>>()?;
+            let mut ss_ids: Vec<(FeatureType, u64, [i32; 4])> = ss_lib
+                .features()
+                .map(|r| {
+                    let f = r?;
+                    let b = f.bounds()?;
+                    Ok((f.kind(), f.id().id, [b.min.x, b.min.y, b.max.x, b.max.y]))
+                })
+                .collect::<crate::Result<_>>()?;
+            mem_ids.sort();
+            ss_ids.sort();
+            assert_eq!(mem_ids, ss_ids, "Single-Sweep feature mismatch on {name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_pipeline_matches_in_memory_on_all_fixtures() -> Result<()> {
+        let _lock = EXTERNAL_TEST_FLAGS_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir()?;
+        type FixtureCase = (&'static str, &'static [u8], u64, usize, TileZooms, bool);
+        let fixtures: &[FixtureCase] = &[
+            (
+                "builder",
+                include_bytes!("../../tests/fixtures/builder.osm.pbf"),
+                16 * 1024,
+                1,
+                TileZooms::Consecutive,
+                false,
+            ),
+            (
+                "builder_compact",
+                include_bytes!("../../tests/fixtures/builder.osm.pbf"),
+                16 * 1024,
+                1,
+                TileZooms::Even,
+                true,
+            ),
+            (
+                "stress",
+                include_bytes!("../../tests/fixtures/stress.osm.pbf"),
+                16 * 1024,
+                16,
+                TileZooms::Consecutive,
+                false,
+            ),
+            (
+                "coincident",
+                include_bytes!("../../tests/fixtures/coincident.osm.pbf"),
+                4 * 1024,
+                4,
+                TileZooms::Even,
+                false,
+            ),
+            (
+                "geometry",
+                include_bytes!("../../tests/fixtures/geometry.osm.pbf"),
+                8 * 1024,
+                4,
+                TileZooms::Consecutive,
+                false,
+            ),
+        ];
+
+        for &(name, pbf_bytes, target_tile_bytes, max_dup, zooms, compact_dict) in fixtures {
+            let src = dir.path().join(format!("{name}.osm.pbf"));
+            std::fs::write(&src, pbf_bytes)?;
+            let mem_path = dir.path().join(format!("{name}-mem.gol"));
+            let ext_path = dir.path().join(format!("{name}-ext.gol"));
+
+            let mem_rep = build_pbf_with_layout(
+                &src,
+                &mem_path,
+                BuildOptions {
+                    compact_dictionary: compact_dict,
+                    target_tile_bytes,
+                    max_duplicate_tiles: max_dup,
+                    memory_limit_bytes: None,
+                    ..Default::default()
+                },
+                zooms,
+            )?;
+            let ext_rep = build_pbf_with_layout(
+                &src,
+                &ext_path,
+                BuildOptions {
+                    compact_dictionary: compact_dict,
+                    target_tile_bytes,
+                    max_duplicate_tiles: max_dup,
+                    memory_limit_bytes: Some(0),
+                    ..Default::default()
+                },
+                zooms,
+            )?;
+            assert_eq!(mem_rep, ext_rep, "BuildReport mismatch on {name}");
+
+            let mem_lib = Library::open(&mem_path)?;
+            let ext_lib = Library::open(&ext_path)?;
+            ext_lib.check_integrity()?;
+
+            assert_eq!(
+                dump_library(&mem_lib)?,
+                dump_library(&ext_lib)?,
+                "external pipeline diverged on {name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_sampled_dict_and_stage41_matches_in_memory_on_all_fixtures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        type FixtureCase = (&'static str, &'static [u8], u64, usize, TileZooms, bool);
+        let fixtures: &[FixtureCase] = &[
+            (
+                "builder",
+                include_bytes!("../../tests/fixtures/builder.osm.pbf"),
+                16 * 1024,
+                1,
+                TileZooms::Consecutive,
+                false,
+            ),
+            (
+                "builder_compact",
+                include_bytes!("../../tests/fixtures/builder.osm.pbf"),
+                16 * 1024,
+                1,
+                TileZooms::Even,
+                true,
+            ),
+            (
+                "stress",
+                include_bytes!("../../tests/fixtures/stress.osm.pbf"),
+                16 * 1024,
+                16,
+                TileZooms::Consecutive,
+                false,
+            ),
+            (
+                "coincident",
+                include_bytes!("../../tests/fixtures/coincident.osm.pbf"),
+                4 * 1024,
+                4,
+                TileZooms::Even,
+                false,
+            ),
+            (
+                "geometry",
+                include_bytes!("../../tests/fixtures/geometry.osm.pbf"),
+                8 * 1024,
+                4,
+                TileZooms::Consecutive,
+                false,
+            ),
+        ];
+
+        let _lock = EXTERNAL_TEST_FLAGS_LOCK.lock().unwrap();
+        struct ResetFusedFlags;
+        impl Drop for ResetFusedFlags {
+            fn drop(&mut self) {
+                external::FORCE_FUSED_PASS1_FOR_TEST
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                external::FORCE_SINGLE_SWEEP_STAGE4
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        external::FORCE_FUSED_PASS1_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+        external::FORCE_SINGLE_SWEEP_STAGE4.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _guard = ResetFusedFlags;
+
+        for &(name, pbf_bytes, target_tile_bytes, max_dup, zooms, compact_dict) in fixtures {
+            let src = dir.path().join(format!("{name}.osm.pbf"));
+            std::fs::write(&src, pbf_bytes)?;
+            let mem_path = dir.path().join(format!("{name}-mem.gol"));
+            let fused_path = dir.path().join(format!("{name}-fused.gol"));
+
+            let mem_rep = build_pbf_with_layout(
+                &src,
+                &mem_path,
+                BuildOptions {
+                    compact_dictionary: compact_dict,
+                    target_tile_bytes,
+                    max_duplicate_tiles: max_dup,
+                    memory_limit_bytes: None,
+                    ..Default::default()
+                },
+                zooms,
+            )?;
+
+            let budget = spill::MemoryBudget::force_spill_in(dir.path(), 32 * 1024 * 1024);
+            let mut fused_out = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&fused_path)?;
+            let fused_rep = external::build_external(
+                std::fs::File::open(&src)?,
+                &mut fused_out,
+                BuildOptions {
+                    compact_dictionary: compact_dict,
+                    target_tile_bytes,
+                    max_duplicate_tiles: max_dup,
+                    memory_limit_bytes: Some(32 * 1024 * 1024),
+                    ..Default::default()
+                },
+                zooms,
+                &budget,
+            )?;
+            assert_eq!(mem_rep, fused_rep, "Fused BuildReport mismatch on {name}");
+
+            let mem_lib = Library::open(&mem_path)?;
+            let fused_lib = Library::open(&fused_path)?;
+            fused_lib.check_integrity()?;
+
+            assert_eq!(
+                dump_library(&mem_lib)?,
+                dump_library(&fused_lib)?,
+                "fused pipeline diverged on {name}"
+            );
+        }
         Ok(())
     }
 }

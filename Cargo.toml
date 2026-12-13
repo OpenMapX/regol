@@ -51,7 +51,7 @@ anyhow = { version = "1", optional = true }
 bytes = { version = "1", optional = true }
 crc32c = "0.6"
 geo.workspace = true
-flate2 = { version = "1", optional = true }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 getrandom = { version = "0.4", optional = true }
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", default-features = false, optional = true }
@@ -68,6 +68,7 @@ tempfile = { workspace = true, optional = true }
 tokio = { version = "1", features = ["net", "rt-multi-thread", "time"], optional = true }
 uom = { version = "0.38", default-features = false, features = ["autoconvert", "f64", "si", "std"] }
 ureq = { version = "3.5.2", default-features = false, features = ["native-tls-no-default"], optional = true }
+zstd = { version = "0.14", optional = true }
 
 [features]
 default = ["parallel"]
@@ -80,6 +81,7 @@ build = [
     "dep:prost", "dep:tempfile",
 ]
 gob = ["dep:flate2"]
+zstd = ["dep:zstd"]
 mmap = ["dep:memmap2", "dep:libc"]
 parallel = ["dep:rayon"]
 way-checkpoints = ["dep:sha2"]

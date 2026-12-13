@@ -20,7 +20,7 @@ path = "src/main.rs"
 geo.workspace = true
 miniz_oxide = { version = "0.9.1", features = ["simd"] }
 rayon.workspace = true
-regol = { workspace = true, features = ["mmap", "build", "parallel", "http"] }
+regol = { workspace = true, features = ["mmap", "build", "parallel", "http", "zstd"] }
 regol-overpass.workspace = true
 itoa = "1"
 rustc-hash = "2"
