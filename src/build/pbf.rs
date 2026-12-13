@@ -2359,15 +2359,12 @@ fn find_marker(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     let mut i = from;
     let end = haystack.len() - needle.len();
     while i <= end {
-        if let Some(rel) = haystack[i..=end].iter().position(|&b| b == first) {
-            let pos = i + rel;
-            if &haystack[pos..pos + needle.len()] == needle {
-                return Some(pos);
-            }
-            i = pos + 1;
-        } else {
-            return None;
+        let rel = haystack[i..=end].iter().position(|&b| b == first)?;
+        let pos = i + rel;
+        if &haystack[pos..pos + needle.len()] == needle {
+            return Some(pos);
         }
+        i = pos + 1;
     }
     None
 }

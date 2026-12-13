@@ -1033,7 +1033,7 @@ pub(super) fn run_stage6(
     for name in rel_sb_names.iter().flatten() {
         nr_jobs.push((2, budget.spill_len(name), name.clone()));
     }
-    nr_jobs.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    nr_jobs.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
 
     if !nr_jobs.is_empty() {
         let next_nr = AtomicUsize::new(0);
@@ -1101,7 +1101,7 @@ pub(super) fn run_stage6(
         .filter_map(Option::take)
         .map(|n| (budget.spill_len(&n), n))
         .collect();
-    way_jobs_6ab.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    way_jobs_6ab.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
 
     if !way_jobs_6ab.is_empty() {
         let next_w = AtomicUsize::new(0);
@@ -1218,7 +1218,7 @@ pub(super) fn run_stage6(
                 .flatten()
                 .map(|n| (budget.spill_len(n), n.clone()))
                 .collect();
-            rel_jobs_6b.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            rel_jobs_6b.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
 
             if !rel_jobs_6b.is_empty() {
                 let next_6b = AtomicUsize::new(0);
@@ -1784,7 +1784,7 @@ pub(super) fn run_stage6(
                             })
                             .collect();
                         let heavy_k = (workers * 2).min(local_tiles);
-                        counts.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                        counts.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
                         let mut is_heavy = vec![false; local_tiles];
                         let mut order = Vec::with_capacity(local_tiles);
                         for &(lt, _) in &counts[..heavy_k] {

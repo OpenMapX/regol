@@ -1132,12 +1132,11 @@ pub(super) fn run_stage4(
                     }
                     *num_resolved_ways += chunk.count as usize;
                 }
-                if (!batch_frames.is_empty() || !batch_meta_frames.is_empty())
-                    && ftx.send((batch_frames, batch_meta_frames)).is_err()
-                {
-                    return Ok(false);
+                if !batch_frames.is_empty() || !batch_meta_frames.is_empty() {
+                    Ok(ftx.send((batch_frames, batch_meta_frames)).is_ok())
+                } else {
+                    Ok(true)
                 }
-                Ok(true)
             };
 
             let sub_wave = (workers * 4).max(4);
@@ -1744,10 +1743,7 @@ pub(super) fn run_stage4(
                                     let mut rdr =
                                         BufReader::with_capacity(2 * 1024 * 1024, rdr_file);
                                     let mut hdr = [0u8; 12];
-                                    loop {
-                                        let Ok((mut cbytes, mut cdescs)) = frx_c.recv() else {
-                                            break;
-                                        };
+                                    while let Ok((mut cbytes, mut cdescs)) = frx_c.recv() {
                                         cbytes.clear();
                                         cdescs.clear();
                                         let read_ok: Result<()> = (|| {
