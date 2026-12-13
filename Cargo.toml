@@ -4,7 +4,7 @@ default-members = ["."]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 rust-version = "1.90.0"
 homepage = "https://regol.org"
 repository = "https://github.com/regol-gis/regol"
@@ -15,8 +15,8 @@ keywords = ["openstreetmap", "geodesk", "gol", "gis", "geospatial"]
 geo = { version = "0.34", default-features = false }
 rayon = "1.12"
 regex = "1"
-regol = { version = "0.4.1", path = ".", default-features = false }
-regol-overpass = { version = "0.4.1", path = "overpass" }
+regol = { version = "0.5.0", path = ".", default-features = false }
+regol-overpass = { version = "0.5.0", path = "overpass" }
 rstar = "0.14"
 serde_json = "1"
 tempfile = { version = "3.10", default-features = false }

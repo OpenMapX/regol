@@ -10,7 +10,7 @@ map. Try a GOQL selector such as `na[amenity=cafe]` in the hosted explorer.
 
 ## Query a library
 
-For the crates.io release, add `regol = "0.4"` to `[dependencies]`. From a
+For the crates.io release, add `regol = "0.5"` to `[dependencies]`. From a
 source checkout, use `cargo add --path /path/to/regol` in your application.
 
 ```rust

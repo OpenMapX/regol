@@ -129,9 +129,9 @@ Add the library to your crate:
 
 ```toml
 [dependencies]
-regol = "0.4"
+regol = "0.5"
 # Optional features:
-# regol = { version = "0.4", features = ["mmap", "build", "way-checkpoints"] }
+# regol = { version = "0.5", features = ["mmap", "build", "way-checkpoints"] }
 ```
 
 When `mmap` is not enabled, `regol` enforces `#![forbid(unsafe_code)]`.

@@ -21,7 +21,7 @@ def cargo(*args, cwd=ROOT):
 
 def add_dependency_notices(archive, prefix, workspace):
     metadata = json.loads(subprocess.check_output([
-        "cargo", "metadata", "--locked", "--format-version", "1", "--features", "build,mmap,http",
+        "cargo", "metadata", "--locked", "--format-version", "1", "--features", "build,mmap,http,zstd",
         "--filter-platform", TARGET,
     ], cwd=workspace))
     for package in metadata["packages"]:
