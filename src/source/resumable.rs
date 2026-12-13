@@ -30,7 +30,9 @@ pub enum TraversalOrder {
 /// then by the order of matching features in that tile.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct TraversalOrdinal {
+    /// Zero-based index of the tile in original traversal order.
     pub tile: u32,
+    /// Zero-based index of the matching feature within its tile.
     pub feature: u32,
 }
 
@@ -39,11 +41,22 @@ pub struct TraversalOrdinal {
 #[non_exhaustive]
 pub enum RangeQueryEvent {
     /// A checked index pass found the bounds of a payload in the byte source.
-    TileExtent { start: u64, length: u64 },
+    TileExtent {
+        /// Byte offset where the tile payload starts in the source.
+        start: u64,
+        /// Length of the tile payload in bytes.
+        length: u64,
+    },
     /// The payload traversal and its output read probes have completed.
-    TileCompleted { start: u64 },
+    TileCompleted {
+        /// Byte offset where the completed tile payload starts in the source.
+        start: u64,
+    },
     /// Number of entries waiting for a probe or for delivery to the caller.
-    Buffered { entries: usize },
+    Buffered {
+        /// Current number of buffered entries.
+        entries: usize,
+    },
 }
 
 /// Scheduling hooks for a [`Source`] with a shared range cache.
