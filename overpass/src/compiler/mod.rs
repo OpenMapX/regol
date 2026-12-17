@@ -57,11 +57,16 @@ pub fn compile(text: &str, viewport: Option<&[[f64; 4]]>) -> Result<Value> {
             .error("Finish with out geom; to display a set."));
     };
     // A single unmodified output can stream as candidates are matched.
-    let output = if parser.outputs.len() == 1 && first.detail.is_none() && first.order.is_none() {
+    let output = if parser.outputs.len() == 1
+        && first.detail.is_none()
+        && first.order.is_none()
+        && first.limit.is_none()
+    {
         PlanOutput::Single {
             show: [first.source.clone()],
             output: first.mode,
             output_name: first.name,
+            output_explicit_mode: first.explicit_mode,
         }
     } else {
         PlanOutput::Ordered {
@@ -93,6 +98,8 @@ enum PlanOutput<'text> {
         show: [String; 1],
         output: &'text str,
         output_name: &'text str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        output_explicit_mode: bool,
     },
     Ordered {
         show: [String; 0],
@@ -106,6 +113,10 @@ struct Output<'text> {
     source: String,
     name: &'text str,
     mode: &'text str,
+    #[serde(rename = "explicitMode", skip_serializing_if = "std::ops::Not::not")]
+    explicit_mode: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<&'text str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -428,6 +439,7 @@ impl<'text> Parser<'text, '_> {
         let mut mode = None;
         let mut detail = None;
         let mut order = None;
+        let mut limit = None;
         let count_error = || diagnostic(line, "Use out count without other output modifiers.");
         if self.tokens.take("count") {
             if !self.tokens.take(";") {
@@ -437,9 +449,22 @@ impl<'text> Parser<'text, '_> {
         } else {
             while !self.tokens.take(";") {
                 let modifier = self.tokens.peek();
+                if !modifier.is_empty() && modifier.bytes().all(|b| b.is_ascii_digit()) {
+                    if limit.is_some() {
+                        return Err(diagnostic(line, "Choose one output limit."));
+                    }
+                    limit = Some(modifier.parse::<u32>().map_err(|_| {
+                        self.tokens
+                            .error("Output limit must fit in an unsigned 32-bit integer.")
+                    })?);
+                    self.tokens.take(modifier);
+                    continue;
+                }
                 let (slot, duplicate) = match modifier {
                     "geom" | "center" => (&mut mode, "Choose one output geometry mode."),
-                    "body" | "skel" => (&mut detail, "Choose one output detail level."),
+                    "body" | "skel" | "ids" | "tags" => {
+                        (&mut detail, "Choose one output detail level.")
+                    }
                     "asc" | "qt" => (&mut order, "Choose one output order."),
                     "count" => return Err(count_error()),
                     "" => {
@@ -469,6 +494,8 @@ impl<'text> Parser<'text, '_> {
             source: source.name.clone(),
             name,
             mode: mode.unwrap_or("geom"),
+            explicit_mode: matches!(mode, Some("geom" | "center")),
+            limit,
             detail,
             order,
         });

@@ -80,8 +80,8 @@ regol overpass uk.gol --file cli/examples/midlands.ql -f ids
 
 Each `out` produces a JSON object on its own line, in statement order.
 Records carry the output set `name` (`_` for the default set), QL `mode`,
-and any explicit `detail` or `order` modifiers. The default `ids` format
-uses type-qualified IDs such as `N123`. An `out count` record has `counts`
+and any explicit `detail`, `order` or `limit` modifiers. The default `ids`
+format uses type-qualified IDs such as `N123`. An `out count` record has `counts`
 in every format. Use `-f count` to summarize feature groups with the same
 per-type and total counts. For example, the Midlands query writes one
 `groups` record with IDs and then one `groups` record with counts.
@@ -96,8 +96,9 @@ Results depend on the snapshot. `-f geojson` writes feature groups as GeoJSON
 FeatureCollections with the output metadata as foreign members. Use it
 directly as a GeoJSON file for a query with a single feature output. For
 multiple outputs, process the response as newline-delimited JSON and
-select each FeatureCollection. `out center` emits center points and
-`out skel` emits empty properties. OSM tags are strings.
+select each FeatureCollection. `out center` emits center points,
+`out skel` and `out ids` emit empty properties, and `out tags` keeps tags.
+OSM tags are strings.
 
 Named-area queries on local GOLs use the sibling `FILE.gol.areas` directory
 when present and can otherwise scan the file. Pass `--area-index DIRECTORY`

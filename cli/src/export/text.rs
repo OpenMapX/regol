@@ -196,7 +196,7 @@ pub(crate) fn write_overpass_geojson<S: Source>(
     check: &impl Fn() -> Result<(), String>,
 ) -> EncodeResult<()> {
     let options = Options {
-        keys: (detail == Some(OutputDetail::Skel)).then(Vec::new),
+        keys: matches!(detail, Some(OutputDetail::Skel | OutputDetail::Ids)).then(Vec::new),
         ..Options::default()
     };
     let encoder = geojson::Encoder::new(Format::GeoJson, &options, DEFAULT_PRECISION);

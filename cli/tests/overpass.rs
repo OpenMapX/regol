@@ -95,7 +95,8 @@ fn stdin_bbox_is_substituted_only_for_the_macro() {
 #[test]
 fn output_formats_respect_counts_center_and_skeleton() {
     let query = b"node[amenity=cafe](0,0,0.002,0.002)->.cafes;
-        .cafes out geom; .cafes out center skel; .cafes out count;";
+        .cafes out geom; .cafes out center skel; .cafes out count;
+        .cafes out ids; .cafes out 1;";
     let geojson = rows(stdin_query("basic.gol", query, &["-f", "geojson"]));
     assert_eq!(geojson[0]["type"], "FeatureCollection");
     assert_eq!(geojson[0]["features"][0]["properties"]["name"], "Café 東京");
@@ -104,8 +105,10 @@ fn output_formats_respect_counts_center_and_skeleton() {
     assert_eq!(geojson[1]["features"][0]["geometry"]["type"], "Point");
     assert_eq!(geojson[1]["features"][0]["properties"], json!({}));
     assert_eq!(geojson[2]["counts"]["total"], 1);
+    assert_eq!(geojson[3]["features"][0]["properties"], json!({}));
+    assert_eq!(rows(stdin_query("basic.gol", query, &[]))[4]["limit"], 1);
     let counts = rows(stdin_query("basic.gol", query, &["--format=count"]));
-    assert_eq!(counts.len(), 3);
+    assert_eq!(counts.len(), 5);
     assert!(counts.iter().all(|group| group["counts"]["total"] == 1));
 }
 

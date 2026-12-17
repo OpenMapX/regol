@@ -1,6 +1,7 @@
 use regol::{Library, source::Source};
 use regol_overpass::{
-    Counts, ExecutedGroup, GroupData, OutputDetail, OutputMode, OutputOrder, execute_groups,
+    Counts, ExecutedGroup, GroupData, OutputDetail, OutputMode, OutputOrder, compile_request,
+    execute_groups,
 };
 use serde_json::json;
 
@@ -109,6 +110,34 @@ fn ascending_and_quadtile_outputs_apply_different_orders() {
 }
 
 #[test]
+fn compiled_outputs_keep_modifiers_and_limit_in_output_order() {
+    let library = Library::new(GOL).unwrap();
+    let run = |modifiers| {
+        let query = format!(r#"node["test:group"=dateline](-1,-180,1,180);out {modifiers};"#);
+        let request = compile_request(&query, None).unwrap();
+        execute_groups(&library, request, &|| Ok(()))
+            .unwrap()
+            .remove(0)
+    };
+    let ascending = run("3");
+    assert_eq!(ascending.limit, Some(3));
+    assert_eq!(ids(&ascending), ["N9", "N10", "N11"]);
+    let quadtile = run("ids qt 3");
+    assert_eq!(quadtile.detail, Some(OutputDetail::Ids));
+    assert_eq!(ids(&quadtile), ["N12", "N10", "N14"]);
+
+    let center = run("center tags");
+    assert_eq!(center.detail, Some(OutputDetail::Tags));
+    assert_eq!(center.mode, OutputMode::Center);
+    assert!(center.explicit_mode);
+    for (modifiers, explicit) in [("", false), ("geom", true)] {
+        let group = run(modifiers);
+        assert_eq!(group.mode, OutputMode::Geom);
+        assert_eq!(group.explicit_mode, explicit);
+    }
+}
+
+#[test]
 fn output_cannot_use_a_future_set_or_count_with_spatial_modifiers() {
     let lib = Library::new(GOL).unwrap();
     for (after, mode, modifiers, diagnostic) in [
@@ -123,6 +152,12 @@ fn output_cannot_use_a_future_set_or_count_with_spatial_modifiers() {
             1,
             "count",
             json!({"detail": "body"}),
+            "without other output modifiers",
+        ),
+        (
+            1,
+            "count",
+            json!({"explicitMode": true}),
             "without other output modifiers",
         ),
     ] {
@@ -141,4 +176,22 @@ fn output_cannot_use_a_future_set_or_count_with_spatial_modifiers() {
             .unwrap();
         assert!(error.contains(diagnostic), "{error}");
     }
+    let plan = json!({
+        "sets": [{"name": "nodes", "source": "n"}],
+        "show": ["nodes"], "output": "count", "outputExplicitMode": true,
+    });
+    let error = execute_groups(&lib, serde_json::from_value(plan).unwrap(), &|| Ok(()))
+        .err()
+        .unwrap();
+    assert!(error.contains("without other output modifiers"), "{error}");
+    let plan = json!({
+        "sets": [{"name": "nodes", "source": "n"}],
+        "outputs": [{"after": 1, "source": "nodes", "name": "_", "mode": "count"}],
+        "outputExplicitMode": true,
+    });
+    let request = serde_json::from_value(plan).unwrap();
+    assert!(
+        execute_groups(&lib, request, &|| Ok(()))
+            .is_err_and(|error| error.contains("either show() or ordered Overpass outputs"))
+    );
 }
