@@ -303,6 +303,27 @@ mod tests {
     }
 
     #[test]
+    fn id_filtered_way_membership_respects_global_bbox() {
+        let lib = Library::new(WAY_LINKS).unwrap();
+        let request = crate::compile_request(
+            "[bbox:0.00019,0.00019,0.00041,0.00041];way[name=Main]->.w;node(w.w)(id:4,1);out;",
+            None,
+        )
+        .unwrap();
+        let groups = execute_groups(&lib, request, &|| Ok(())).unwrap();
+        let GroupData::Features(features) = &groups[0].data else {
+            panic!("expected features");
+        };
+        assert_eq!(
+            features
+                .iter()
+                .map(|f| f.id().to_string())
+                .collect::<Vec<_>>(),
+            ["N1"]
+        );
+    }
+
+    #[test]
     fn way_and_node_membership_deduplicates_by_identity_with_or_without_original_ids() {
         let windows = json!([[0.00019, 0.00019, 0.00041, 0.00041]]);
         let mut clipped = membership("clipped", "node", "w", "owners", Value::Null);
